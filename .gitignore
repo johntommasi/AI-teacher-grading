@@ -1,0 +1,5 @@
+photos/
+certs/
+*.exe
+__pycache__/
+*.pyc
