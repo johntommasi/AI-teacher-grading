@@ -1,5 +1,26 @@
+# 构建产物
+build/
+dist/
+*.spec
+
+# 可执行与二进制
+*.exe
+*.dll
+
+# 私有物：私钥、发码工具、授权日志（绝不入库）
+*.pem
+*.key
+*.p12
+*.pfx
+seller-tools/
+license_log.csv
+license_private*
+.env
+
+# 运行期数据（学生照片，隐私）
 photos/
 certs/
-*.exe
+
+# Python
 __pycache__/
 *.pyc
