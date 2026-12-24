@@ -1,25 +1,32 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-卷子拍照归档小工具（零依赖，单文件）
+卷子拍照归档小工具 v2（单文件，免安装）
 用法：
     python server.py [端口]
 或直接双击打包好的 exe。
-手机与电脑都开着 Tailscale，手机浏览器打开终端里打印的地址：
-  - https://<机器名>.ts.net:8443  网页内连拍（点一下拍一张，不弹确认）
-  - http://100.x.x.x:8000         备用（系统相机逐张拍）
+
+启动后自动开本地服务 + 免费公网 HTTPS 隧道（cloudflared 快速隧道，免注册），
+终端打印访问地址并弹出二维码，手机扫码即可网页内连拍；
 照片自动保存到 photos/<姓名>/01.jpg、02.jpg ...
+
+授权：离线 Ed25519 签名授权码，未授权可试用 7 天。
 """
+import base64
+import hashlib
 import json
 import os
 import re
+import shutil
 import socket
-import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
+import uuid
+import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 try:
@@ -33,7 +40,7 @@ else:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 PHOTO_DIR = os.path.join(BASE_DIR, "photos")
-PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8000
+PORT = next((int(a) for a in sys.argv[1:] if a.isdigit()), 8000)
 MAX_BYTES = 30 * 1024 * 1024
 LOCK = threading.Lock()
 
@@ -75,66 +82,264 @@ def lan_ip():
         s.close()
 
 
-def ts_exe():
-    candidates = ["tailscale"]
-    if sys.platform == "win32":
-        candidates.append(r"C:\Program Files\Tailscale\tailscale.exe")
-        candidates.append(r"C:\Program Files (x86)\Tailscale\tailscale.exe")
-    for exe in candidates:
-        try:
-            subprocess.check_output([exe, "version"], stderr=subprocess.DEVNULL, timeout=3)
-            return exe
-        except Exception:
-            continue
-    return None
+# ---------------- 授权（离线 Ed25519 签名，不联网） ----------------
+LICENSE_PUBKEY = "57c70582a41f41f1674ba2b3a0e336f493b7338fa7e309251107ecab640d2d52"
+TRIAL_DAYS = 7
+STATE_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "PaperScan")
+STATE_PATH = os.path.join(STATE_DIR, "license.json")
 
 
-def tailscale_ip(exe):
-    if not exe:
-        return None
+def _b64u_decode(s):
+    s = s.strip().replace("-", "+").replace("_", "/")
+    s += "=" * (-len(s) % 4)
+    return base64.b64decode(s)
+
+
+def verify_code(code):
+    """校验授权码，返回 payload 字典；无效/过期返回 None。"""
     try:
-        out = subprocess.check_output([exe, "ip", "-4"], stderr=subprocess.DEVNULL, timeout=4)
-        lines = out.decode("utf-8", "ignore").strip().splitlines()
-        if lines and lines[0].strip():
-            return lines[0].strip()
+        code = (code or "").strip()
+        if not code.startswith("TCHR1."):
+            return None
+        a, b = code[len("TCHR1."):].split(".")
+        raw = _b64u_decode(a)
+        sig = _b64u_decode(b)
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        Ed25519PublicKey.from_public_bytes(bytes.fromhex(LICENSE_PUBKEY)).verify(sig, raw)
+        payload = json.loads(raw.decode("utf-8"))
+        if payload.get("v") != 1:
+            return None
+        t = str(payload.get("t", "0"))
+        if t != "0" and t < time.strftime("%Y-%m-%d"):
+            return None
+        return payload
+    except Exception:
+        return None
+
+
+def machine_code():
+    """本机稳定标识 → 机器码 XXXX-XXXX-XXXX（重装系统或换主板/硬盘可能变化）。"""
+    parts = []
+    if sys.platform == "win32":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography") as k:
+                guid, _ = winreg.QueryValueEx(k, "MachineGuid")
+                parts.append(str(guid))
+        except Exception:
+            pass
+    try:
+        parts.append(str(uuid.getnode()))
     except Exception:
         pass
-    return None
+    if not parts:
+        parts.append(socket.gethostname())
+    h = hashlib.sha256(("paperscan|" + "|".join(parts)).encode("utf-8")).hexdigest().upper()
+    return "%s-%s-%s" % (h[:4], h[4:8], h[8:12])
 
 
-def tailscale_dns(exe):
-    if not exe:
-        return None
+def check_code(code):
+    """返回 (payload, 错误说明)。payload 为 None 表示不可用。"""
+    payload = verify_code(code)
+    if not payload:
+        return None, "授权码无效或已过期"
+    if payload.get("m") != machine_code():
+        return None, "此授权码绑定的是另一台电脑（本机机器码 %s），请联系卖家重发" % machine_code()
+    return payload, ""
+
+
+def license_text(payload):
+    t = str(payload.get("t", "0"))
+    who = payload.get("n") or ""
+    s = "已授权"
+    if who:
+        s += "（%s）" % who
+    s += "，永久有效" if t == "0" else "，有效期至 %s" % t
+    return s
+
+
+def load_state():
     try:
-        out = subprocess.check_output([exe, "status", "--json"], stderr=subprocess.DEVNULL, timeout=5)
-        d = json.loads(out.decode("utf-8", "ignore"))
-        dns = ((d.get("Self") or {}).get("DNSName") or "").rstrip(".")
-        return dns or None
+        with open(STATE_PATH, encoding="utf-8") as f:
+            return json.load(f)
     except Exception:
-        return None
+        return {}
 
 
-def ensure_cert(exe, dns):
-    """尝试用 tailscale cert 获取 Let's Encrypt 证书；失败返回 (None, None)。"""
-    if not exe or not dns:
+def save_state(st):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(STATE_PATH, "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def _trial_left(trial_start):
+    try:
+        d0 = time.mktime(time.strptime(trial_start, "%Y-%m-%d"))
+        d1 = time.mktime(time.strptime(time.strftime("%Y-%m-%d"), "%Y-%m-%d"))
+        return TRIAL_DAYS - int(round((d1 - d0) / 86400.0))
+    except Exception:
+        return 0
+
+
+def ensure_license(force_prompt=False):
+    """返回 (是否可用, 状态说明)。首次运行自动进入 7 天试用。"""
+    mc = machine_code()
+    st = load_state()
+    if st.get("m") != mc:  # 换了电脑：清空旧状态，避免拷状态绕过试用
+        st = {}
+    st["m"] = mc
+    code = st.get("code")
+    if code and not force_prompt:
+        payload, _err = check_code(code)
+        if payload:
+            return True, license_text(payload)
+        st.pop("code", None)
+    trial_start = st.get("trial_start")
+    left = _trial_left(trial_start) if trial_start else 0
+    if trial_start and not force_prompt and left > 0:
+        save_state(st)
+        return True, "试用中，剩余 %d 天（激活授权请运行：卷子拍照.exe -a）" % left
+    print("-" * 56)
+    print("  本机机器码：%s" % mc)
+    if trial_start:
+        print("  试用已结束，请输入授权码激活（一次购买，永久使用）")
+    else:
+        print("  尚未激活：把上面的机器码发给卖家换取授权码，")
+        print("  粘贴授权码后回车；直接回车可免费试用 %d 天" % TRIAL_DAYS)
+    try:
+        code = input("  授权码：").strip()
+    except Exception:
+        code = ""
+    if code:
+        payload, err = check_code(code)
+        if payload:
+            st["code"] = code
+            save_state(st)
+            return True, license_text(payload)
+        print("  %s，请检查是否复制完整。" % err)
+        save_state(st)
+        return False, ""
+    if trial_start:
+        save_state(st)
+        if left > 0:
+            return True, "试用中，剩余 %d 天" % left
+        return False, ""
+    st["trial_start"] = time.strftime("%Y-%m-%d")
+    save_state(st)
+    return True, "试用开始，剩余 %d 天" % TRIAL_DAYS
+
+
+# ---------------- 公网通道（cloudflared 免费快速隧道，免注册） ----------------
+def cloudflared_path():
+    if getattr(sys, "frozen", False):
+        p = os.path.join(getattr(sys, "_MEIPASS", ""), "cloudflared.exe")
+        if os.path.isfile(p):
+            return p
+    p = os.path.join(BASE_DIR, "cloudflared.exe")
+    if os.path.isfile(p):
+        return p
+    return shutil.which("cloudflared")
+
+
+def _kill_old_tunnel():
+    """结束上次残留的隧道进程（窗口被强制关闭时可能留下）。"""
+    pid_file = os.path.join(STATE_DIR, "tunnel.pid")
+    try:
+        with open(pid_file) as f:
+            pid = int(f.read().strip())
+        os.kill(pid, 9)
+    except Exception:
+        pass
+    try:
+        os.remove(pid_file)
+    except Exception:
+        pass
+
+
+def start_tunnel(port, timeout=45):
+    """启动快速隧道，返回 (进程, 公网 https 地址)；失败返回 (None, None)。
+    注意：cloudflared 的日志必须写到文件而不是管道（管道读不到地址且会卡住）。"""
+    exe = cloudflared_path()
+    if not exe:
         return None, None
-    cert_dir = os.path.join(BASE_DIR, "certs")
-    cert_path = os.path.join(cert_dir, dns + ".crt")
-    key_path = os.path.join(cert_dir, dns + ".key")
-    fresh = False
-    if os.path.isfile(cert_path) and os.path.isfile(key_path):
-        fresh = (time.time() - os.path.getmtime(cert_path)) < 60 * 24 * 3600
-    if not fresh:
-        os.makedirs(cert_dir, exist_ok=True)
+    _kill_old_tunnel()
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+    log_path = os.path.join(tempfile.gettempdir(), "paperscan_tunnel.log")
+    try:
+        logf = open(log_path, "wb")
+        proc = subprocess.Popen(
+            [exe, "tunnel", "--url", "http://127.0.0.1:%d" % port, "--no-autoupdate"],
+            stdout=subprocess.DEVNULL, stderr=logf, stdin=subprocess.DEVNULL,
+            creationflags=flags)
+    except Exception:
+        return None, None
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(os.path.join(STATE_DIR, "tunnel.pid"), "w") as f:
+            f.write(str(proc.pid))
+    except Exception:
+        pass
+    deadline = time.time() + timeout
+    url = None
+    while time.time() < deadline:
         try:
-            subprocess.check_output(
-                [exe, "cert", "--cert-file", cert_path, "--key-file", key_path, dns],
-                stderr=subprocess.STDOUT, timeout=30)
+            logf.flush()
+            with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
+                m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", f.read())
+            if m:
+                url = m.group(0)
+                break
         except Exception:
-            return None, None
-    if os.path.isfile(cert_path) and os.path.isfile(key_path):
-        return cert_path, key_path
+            pass
+        if proc.poll() is not None:
+            break
+        time.sleep(0.2)
+    try:
+        logf.close()
+    except Exception:
+        pass
+    if url:
+        return proc, url
+    try:
+        proc.terminate()
+    except Exception:
+        pass
     return None, None
+
+
+def show_qr(url):
+    """把访问地址生成二维码，弹到浏览器里让老师扫。"""
+    if os.environ.get("PAPERSCAN_NO_QR"):
+        return
+    try:
+        import qrcode
+        import qrcode.image.svg
+        img = qrcode.make(url, image_factory=qrcode.image.svg.SvgPathImage, box_size=10, border=2)
+        svg = img.to_string()
+        if isinstance(svg, bytes):
+            svg = svg.decode("utf-8")
+        svg = svg.replace("<svg ", "<svg style='width:100%;height:100%' ", 1)
+        html = (
+            "<!doctype html><html lang='zh-CN'><meta charset='utf-8'><title>手机扫码进入</title>"
+            "<body style='margin:0;display:flex;flex-direction:column;align-items:center;justify-content:center;"
+            "height:100vh;font-family:\"Microsoft YaHei\",sans-serif;background:#f4f6f8'>"
+            "<div style='font-size:24px;color:#0f766e;font-weight:700;margin-bottom:4px'>手机扫码，打开拍照页</div>"
+            "<div style='font-size:14px;color:#6b7683;margin-bottom:18px'>用手机相机或微信扫一扫，即可开始拍照</div>"
+            "<div style='width:320px;height:320px;background:#fff;padding:10px;border-radius:16px;"
+            "box-shadow:0 2px 12px rgba(0,0,0,.08)'>" + svg + "</div>"
+            "<div style='margin-top:16px;font-size:12px;color:#98a2b3;word-break:break-all;max-width:420px;"
+            "text-align:center'>" + url + "</div>"
+            "<div style='margin-top:10px;font-size:13px;color:#d64545'>每次重启程序地址会变，请重新扫码</div>"
+            "</body></html>")
+        p = os.path.join(tempfile.gettempdir(), "卷子拍照_扫码.html")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(html)
+        webbrowser.open("file:///" + p.replace("\\", "/"))
+    except Exception as e:
+        print("  [二维码生成失败] %s" % e)
 
 
 PAGE = r"""<!doctype html>
@@ -644,65 +849,66 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {"ok": True, "name": name, "file": filename, "count": count})
 
 
-def start_https(cert_path, key_path, port):
-    srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.load_cert_chain(cert_path, key_path)
-    srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
-    t.start()
-    return srv
-
-
 def main():
+    global PORT
+    force = ("-a" in sys.argv) or ("--activate" in sys.argv)
+    pos = [a for a in sys.argv[1:] if not a.startswith("-")]
+    if pos:
+        try:
+            PORT = int(pos[0])
+        except ValueError:
+            pass
     os.makedirs(PHOTO_DIR, exist_ok=True)
-    exe = ts_exe()
-    ts_ip = tailscale_ip(exe)
-    dns = tailscale_dns(exe)
-    cert_path, key_path = ensure_cert(exe, dns)
-    https_srv = None
-    https_port = None
-    if cert_path:
-        for p in (8443, 8444):
-            try:
-                https_srv = start_https(cert_path, key_path, p)
-                https_port = p
-                break
-            except Exception:
-                continue
-    lan = lan_ip()
-    print("=" * 56)
-    print("  卷子拍照归档 已启动")
-    if https_port and dns:
-        print("  手机连拍（HTTPS，推荐）：https://%s:%d" % (dns, https_port))
-    if ts_ip:
-        print("  手机备用（HTTP）：http://%s:%d" % (ts_ip, PORT))
-    else:
-        print("  [未检测到 Tailscale] 请先打开并登录 Tailscale")
-        print("  临时局域网地址：http://%s:%d" % (lan, PORT))
-    print("  本机访问：http://127.0.0.1:%d" % PORT)
-    if not https_port:
-        print("  [连拍未启用] 没有 HTTPS 证书，手机只能用系统相机逐张拍")
-        print("  开启方法：Tailscale 管理台 → DNS → HTTPS Certificates → Enable")
-        print("  开启后重启本程序，会自动获取证书并开启连拍")
-    print("  照片保存到：%s" % PHOTO_DIR)
-    print("  关闭本窗口即停止服务")
-    print("=" * 56)
-    sys.stdout.flush()
+
+    ok, info = ensure_license(force)
+    if not ok:
+        print()
+        print("  未授权或试用已结束，程序退出。")
+        print("  获取授权码后运行：卷子拍照.exe -a 粘贴授权码即可激活。")
+        if getattr(sys, "frozen", False):
+            input("  按回车退出...")
+        sys.exit(2)
+
     try:
         server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     except OSError as e:
         print("启动失败：端口 %d 被占用或不可用（%s）" % (PORT, e))
-        print("可以换个端口：在命令行运行 server.py 8001")
+        print("可以换个端口：卷子拍照.exe 8001")
         if getattr(sys, "frozen", False):
             input("按回车退出...")
         sys.exit(1)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    print("=" * 56, flush=True)
+    print("  卷子拍照归档 已启动", flush=True)
+    print("  授权状态：%s" % info, flush=True)
+    print("  正在建立公网通道（约 10 秒）...", flush=True)
+    proc, url = start_tunnel(PORT)
+    if url:
+        print("  手机访问（扫码或输入）：%s" % url, flush=True)
+    else:
+        print("  [公网通道建立失败] 手机需与电脑在同一 WiFi，访问：http://%s:%d" % (lan_ip(), PORT), flush=True)
+    print("  本机访问：http://127.0.0.1:%d" % PORT, flush=True)
+    print("  照片保存到：%s" % PHOTO_DIR, flush=True)
+    print("  关闭本窗口即停止服务", flush=True)
+    print("=" * 56, flush=True)
+    if url:
+        show_qr(url)
     try:
-        server.serve_forever()
+        while True:
+            time.sleep(1)
     except KeyboardInterrupt:
         pass
     finally:
-        server.server_close()
+        if proc:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        try:
+            server.server_close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
