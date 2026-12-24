@@ -310,10 +310,11 @@ def start_tunnel(port, timeout=45):
     return None, None
 
 
-def show_qr(url):
-    """把访问地址生成二维码，弹到浏览器里让老师扫。"""
-    if os.environ.get("PAPERSCAN_NO_QR"):
-        return
+QR_TARGET = ""  # 当前访问地址，供 /qr 扫码页使用
+
+
+def qr_page_html(url):
+    """生成扫码页 HTML（内嵌 SVG 二维码）；失败返回 None。"""
     try:
         import qrcode
         import qrcode.image.svg
@@ -322,10 +323,12 @@ def show_qr(url):
         if isinstance(svg, bytes):
             svg = svg.decode("utf-8")
         svg = svg.replace("<svg ", "<svg style='width:100%;height:100%' ", 1)
-        html = (
-            "<!doctype html><html lang='zh-CN'><meta charset='utf-8'><title>手机扫码进入</title>"
+        return (
+            "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<title>手机扫码进入</title></head>"
             "<body style='margin:0;display:flex;flex-direction:column;align-items:center;justify-content:center;"
-            "height:100vh;font-family:\"Microsoft YaHei\",sans-serif;background:#f4f6f8'>"
+            "min-height:100vh;font-family:\"Microsoft YaHei\",sans-serif;background:#f4f6f8'>"
             "<div style='font-size:24px;color:#0f766e;font-weight:700;margin-bottom:4px'>手机扫码，打开拍照页</div>"
             "<div style='font-size:14px;color:#6b7683;margin-bottom:18px'>用手机相机或微信扫一扫，即可开始拍照</div>"
             "<div style='width:320px;height:320px;background:#fff;padding:10px;border-radius:16px;"
@@ -334,12 +337,33 @@ def show_qr(url):
             "text-align:center'>" + url + "</div>"
             "<div style='margin-top:10px;font-size:13px;color:#d64545'>每次重启程序地址会变，请重新扫码</div>"
             "</body></html>")
-        p = os.path.join(tempfile.gettempdir(), "卷子拍照_扫码.html")
-        with open(p, "w", encoding="utf-8") as f:
-            f.write(html)
-        webbrowser.open("file:///" + p.replace("\\", "/"))
     except Exception as e:
         print("  [二维码生成失败] %s" % e)
+        return None
+
+
+def show_qr(url):
+    """打开本地 HTTP 扫码页（http://127.0.0.1:端口/qr），避免 file:// 在部分浏览器下卡加载。"""
+    global QR_TARGET
+    QR_TARGET = url
+    if os.environ.get("PAPERSCAN_NO_QR"):
+        return
+    try:
+        webbrowser.open("http://127.0.0.1:%d/qr" % PORT)
+    except Exception as e:
+        print("  [扫码页打开失败] %s（可手动浏览器打开 http://127.0.0.1:%d/qr）" % (e, PORT))
+
+
+def print_terminal_qr(url):
+    """在终端直接打印二维码（半块字符），手机可对着屏幕扫。"""
+    try:
+        import qrcode
+        qr = qrcode.QRCode(border=1)
+        qr.add_data(url)
+        qr.make(fit=True)
+        qr.print_ascii(invert=True)
+    except Exception as e:
+        print("  [终端二维码绘制失败] %s" % e)
 
 
 PAGE = r"""<!doctype html>
@@ -793,6 +817,14 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         if path in ("/", "/index.html"):
             self._send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
+        elif path == "/qr":
+            url = QR_TARGET or ("http://127.0.0.1:%d" % PORT)
+            html = qr_page_html(url)
+            if html is None:
+                html = ("<!doctype html><meta charset='utf-8'><title>手机扫码进入</title>"
+                        "<body style='font-family:sans-serif;padding:24px'><h3>请用手机访问下面的地址：</h3>"
+                        "<p style='word-break:break-all'>%s</p></body>" % url)
+            self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
         elif path == "/next":
             qs = urllib.parse.parse_qs(parsed.query)
             name = safe_name((qs.get("name") or [""])[0])
@@ -886,8 +918,11 @@ def main():
     proc, url = start_tunnel(PORT)
     if url:
         print("  手机访问（扫码或输入）：%s" % url, flush=True)
+        print_terminal_qr(url)
     else:
-        print("  [公网通道建立失败] 手机需与电脑在同一 WiFi，访问：http://%s:%d" % (lan_ip(), PORT), flush=True)
+        lan_url = "http://%s:%d" % (lan_ip(), PORT)
+        print("  [公网通道建立失败] 手机需与电脑在同一 WiFi，访问：%s" % lan_url, flush=True)
+        print_terminal_qr(lan_url)
     print("  本机访问：http://127.0.0.1:%d" % PORT, flush=True)
     print("  照片保存到：%s" % PHOTO_DIR, flush=True)
     print("  关闭本窗口即停止服务", flush=True)
