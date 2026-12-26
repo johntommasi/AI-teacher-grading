@@ -259,12 +259,25 @@ def _kill_old_tunnel():
         pass
 
 
-def start_tunnel(port, timeout=45):
-    """启动快速隧道，返回 (进程, 公网 https 地址)；失败返回 (None, None)。
-    注意：cloudflared 的日志必须写到文件而不是管道（管道读不到地址且会卡住）。"""
+def _tail_reason(log_path):
+    """从隧道日志里提炼一句失败原因（如 HTTP 429 限流），便于终端里直接看懂。"""
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
+            txt = f.read()
+        m = re.search(r"status (\d{3})", txt)
+        if m:
+            return "Cloudflare 返回 %s" % m.group(1)
+        lines = [l.strip() for l in txt.splitlines() if l.strip()]
+        return lines[-1][:90] if lines else ""
+    except Exception:
+        return ""
+
+
+def _start_cloudflared(port, timeout=22):
+    """主通道：Cloudflare 快速隧道。返回 (进程, 地址, 失败原因)。"""
     exe = cloudflared_path()
     if not exe:
-        return None, None
+        return None, None, "未找到 cloudflared"
     _kill_old_tunnel()
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
     log_path = os.path.join(tempfile.gettempdir(), "paperscan_tunnel.log")
@@ -275,7 +288,7 @@ def start_tunnel(port, timeout=45):
             stdout=subprocess.DEVNULL, stderr=logf, stdin=subprocess.DEVNULL,
             creationflags=flags)
     except Exception:
-        return None, None
+        return None, None, "cloudflared 启动失败"
     try:
         os.makedirs(STATE_DIR, exist_ok=True)
         with open(os.path.join(STATE_DIR, "tunnel.pid"), "w") as f:
@@ -288,7 +301,69 @@ def start_tunnel(port, timeout=45):
         try:
             logf.flush()
             with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
-                m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", f.read())
+                txt = f.read()
+            m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", txt)
+            if m:
+                url = m.group(0)
+                break
+            if "quick tunnel provisioning failed" in txt:
+                break
+        except Exception:
+            pass
+        if proc.poll() is not None:
+            break
+        time.sleep(0.2)
+    try:
+        logf.close()
+    except Exception:
+        pass
+    if url:
+        return proc, url, ""
+    reason = _tail_reason(log_path)
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+    return None, None, reason
+
+
+def _start_lhr(port, timeout=20):
+    """备用通道：localhost.run（系统自带 ssh，免注册，HTTPS）。返回 (进程, 地址, 失败原因)。"""
+    ssh = shutil.which("ssh")
+    if not ssh:
+        for cand in (r"C://Windows//System32//OpenSSH//ssh.exe", r"C://Program Files//OpenSSH//ssh.exe"):
+            if os.path.isfile(cand):
+                ssh = cand
+                break
+    if not ssh:
+        return None, None, "系统没有 ssh 客户端"
+    _kill_old_tunnel()
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+    log_path = os.path.join(tempfile.gettempdir(), "paperscan_tunnel_lhr.log")
+    try:
+        logf = open(log_path, "wb")
+        proc = subprocess.Popen(
+            [ssh, "-T", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+             "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
+             "-o", "ConnectTimeout=8", "-o", "ExitOnForwardFailure=yes",
+             "-R", "80:127.0.0.1:%d" % port, "nokey@localhost.run"],
+            stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, creationflags=flags)
+    except Exception:
+        return None, None, "ssh 启动失败"
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(os.path.join(STATE_DIR, "tunnel.pid"), "w") as f:
+            f.write(str(proc.pid))
+    except Exception:
+        pass
+    deadline = time.time() + timeout
+    url = None
+    while time.time() < deadline:
+        try:
+            logf.flush()
+            with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
+                txt = f.read()
+            m = re.search(r"https://[a-z0-9.-]+\.lhr\.life", txt)
             if m:
                 url = m.group(0)
                 break
@@ -302,11 +377,28 @@ def start_tunnel(port, timeout=45):
     except Exception:
         pass
     if url:
-        return proc, url
+        return proc, url, ""
+    reason = _tail_reason(log_path)
     try:
         proc.terminate()
     except Exception:
         pass
+    return None, None, reason
+
+
+def start_tunnel(port, timeout=22):
+    """建立公网通道：优先 Cloudflare 快速隧道，失败（如被 429 限流）自动切 localhost.run 备用通道。
+    返回 (进程, 公网 https 地址)；都失败返回 (None, None)。"""
+    proc, url, reason = _start_cloudflared(port, timeout)
+    if url:
+        return proc, url
+    print("  [公网通道] Cloudflare 暂不可用%s，切换备用通道（localhost.run）..." % ("（%s）" % reason if reason else ""), flush=True)
+    proc, url, reason2 = _start_lhr(port, 20)
+    if url:
+        print("  [公网通道] 备用通道已建立（localhost.run）", flush=True)
+        return proc, url
+    if reason2:
+        print("  [备用通道] 失败：%s" % reason2, flush=True)
     return None, None
 
 
