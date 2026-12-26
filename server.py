@@ -386,9 +386,86 @@ def _start_lhr(port, timeout=20):
     return None, None, reason
 
 
+def named_tunnel_cfg():
+    """固定域名通道配置：环境变量或程序目录下 tunnel.json（{"token":"...","hostname":"data789.ccwu.cc"}）。"""
+    tok = os.environ.get("PAPERSCAN_TUNNEL_TOKEN")
+    host = os.environ.get("PAPERSCAN_HOSTNAME")
+    p = os.path.join(BASE_DIR, "tunnel.json")
+    if os.path.isfile(p):
+        try:
+            with open(p, encoding="utf-8") as f:
+                d = json.load(f)
+            tok = tok or d.get("token")
+            host = host or d.get("hostname")
+        except Exception:
+            pass
+    if tok and host:
+        return tok.strip(), host.strip().lower()
+    return None, None
+
+
+def _start_named(port, token, hostname, timeout=25):
+    """固定域名通道：cloudflared 命名隧道（token 方式，路由在 Cloudflare 后台配好）。
+    返回 (进程, 固定地址, 失败原因)。"""
+    exe = cloudflared_path()
+    if not exe:
+        return None, None, "未找到 cloudflared"
+    _kill_old_tunnel()
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+    log_path = os.path.join(tempfile.gettempdir(), "paperscan_named.log")
+    try:
+        logf = open(log_path, "wb")
+        proc = subprocess.Popen(
+            [exe, "tunnel", "--no-autoupdate", "run", "--token", token],
+            stdout=subprocess.DEVNULL, stderr=logf, stdin=subprocess.DEVNULL,
+            creationflags=flags)
+    except Exception:
+        return None, None, "cloudflared 启动失败"
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(os.path.join(STATE_DIR, "tunnel.pid"), "w") as f:
+            f.write(str(proc.pid))
+    except Exception:
+        pass
+    deadline = time.time() + timeout
+    ok = False
+    while time.time() < deadline:
+        try:
+            logf.flush()
+            with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
+                txt = f.read()
+            if "Registered tunnel connection" in txt:
+                ok = True
+                break
+        except Exception:
+            pass
+        if proc.poll() is not None:
+            break
+        time.sleep(0.2)
+    try:
+        logf.close()
+    except Exception:
+        pass
+    if ok:
+        return proc, "https://" + hostname, ""
+    reason = _tail_reason(log_path)
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+    return None, None, reason
+
+
 def start_tunnel(port, timeout=22):
-    """建立公网通道：优先 Cloudflare 快速隧道，失败（如被 429 限流）自动切 localhost.run 备用通道。
-    返回 (进程, 公网 https 地址)；都失败返回 (None, None)。"""
+    """建立公网通道：配了固定域名(tunnel.json)优先用它；否则 Cloudflare 快速隧道，
+    失败（如被 429 限流）自动切 localhost.run 备用通道。返回 (进程, 公网 https 地址)。"""
+    tok, host = named_tunnel_cfg()
+    if tok:
+        print("  [公网通道] 固定域名 %s ..." % host, flush=True)
+        proc, url, reason = _start_named(port, tok, host)
+        if url:
+            return proc, url
+        print("  [固定域名] 失败%s，改用临时地址..." % ("（%s）" % reason if reason else ""), flush=True)
     proc, url, reason = _start_cloudflared(port, timeout)
     if url:
         return proc, url
@@ -403,9 +480,10 @@ def start_tunnel(port, timeout=22):
 
 
 QR_TARGET = ""  # 当前访问地址，供 /qr 扫码页使用
+QR_FIXED = False  # 是否固定域名（决定扫码页底部提示语）
 
 
-def qr_page_html(url):
+def qr_page_html(url, fixed=False):
     """生成扫码页 HTML（内嵌 SVG 二维码）；失败返回 None。"""
     try:
         import qrcode
@@ -427,17 +505,20 @@ def qr_page_html(url):
             "box-shadow:0 2px 12px rgba(0,0,0,.08)'>" + svg + "</div>"
             "<div style='margin-top:16px;font-size:12px;color:#98a2b3;word-break:break-all;max-width:420px;"
             "text-align:center'>" + url + "</div>"
-            "<div style='margin-top:10px;font-size:13px;color:#d64545'>每次重启程序地址会变，请重新扫码</div>"
-            "</body></html>")
+            + ("<div style='margin-top:10px;font-size:13px;color:#178a52'>地址固定不变，可添加到手机主屏，下次直接打开</div>"
+               if fixed else
+               "<div style='margin-top:10px;font-size:13px;color:#d64545'>每次重启程序地址会变，请重新扫码</div>")
+            + "</body></html>")
     except Exception as e:
         print("  [二维码生成失败] %s" % e)
         return None
 
 
-def show_qr(url):
+def show_qr(url, fixed=False):
     """打开本地 HTTP 扫码页（http://127.0.0.1:端口/qr），避免 file:// 在部分浏览器下卡加载。"""
-    global QR_TARGET
+    global QR_TARGET, QR_FIXED
     QR_TARGET = url
+    QR_FIXED = bool(fixed)
     if os.environ.get("PAPERSCAN_NO_QR"):
         return
     try:
@@ -462,9 +543,9 @@ PAGE = r"""<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="theme-color" content="#0f766e">
+<meta name="theme-color" content="#0b0f14">
 <title>卷子拍照归档</title>
 <style>
   :root {
@@ -473,13 +554,16 @@ PAGE = r"""<!doctype html>
     --line: #e4e8ec; --err: #d64545;
   }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-  html, body { margin: 0; min-height: 100%; }
+  html, body { margin: 0; padding: 0; }
   body {
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-    background: var(--bg); color: var(--ink); display: flex; justify-content: center;
+    background: var(--bg); color: var(--ink); touch-action: manipulation;
   }
-  .app { width: 100%; max-width: 520px; padding: 22px 16px calc(28px + env(safe-area-inset-bottom)); }
+  body.live-on { background: #000; overflow: hidden; position: fixed; inset: 0; }
+  .app { width: 100%; max-width: 520px; margin: 0 auto; padding: 22px 16px calc(28px + env(safe-area-inset-bottom)); }
+  body.live-on .app { max-width: none; margin: 0; padding: 0; }
   header { margin-bottom: 18px; }
+  body.live-on header { display: none; }
   h1 { font-size: 21px; margin: 0 0 4px; letter-spacing: .5px; }
   .sub { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.5; }
   .card {
@@ -495,28 +579,32 @@ PAGE = r"""<!doctype html>
   }
   input[type=text]:focus { border-color: var(--brand); }
   .btn {
-    width: 100%; height: 52px; border: 0; border-radius: 12px; font-size: 17px; font-weight: 600;
+    border: 0; border-radius: 12px; font-size: 17px; font-weight: 600;
     cursor: pointer; transition: transform .06s, background .15s; user-select: none;
   }
   .btn:active { transform: scale(.985); }
   .btn.primary { background: var(--brand); color: #fff; }
   .btn.primary:active { background: var(--brand-dark); }
   .btn.ghost { background: var(--brand-soft); color: var(--brand-dark); }
-  #startBtn { margin-top: 14px; }
-  .who { display: flex; align-items: center; gap: 10px; }
-  .who-label { font-size: 13px; color: var(--muted); }
-  .who strong { font-size: 20px; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .link {
-    background: none; border: 0; color: var(--brand); font-size: 14px; font-weight: 600;
-    padding: 8px 6px; cursor: pointer;
-  }
-  .count { margin-top: 6px; font-size: 13px; color: var(--muted); }
+  #startBtn { width: 100%; height: 52px; margin-top: 14px; }
+  .btn.big { height: 84px; font-size: 21px; border-radius: 18px; flex: 1; letter-spacing: 2px; }
+  .btn.ghost.side { width: 108px; height: 84px; border-radius: 18px; font-size: 15px; flex: 0 0 auto; }
+
+  /* ---- 顶部信息（两种模式共用同一组节点） ---- */
+  .topbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .who { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+  .who-label { font-size: 13px; color: var(--muted); white-space: nowrap; }
+  .who strong { font-size: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .top-right { display: flex; align-items: center; gap: 10px; flex: 0 0 auto; }
+  .count { font-size: 13px; color: var(--muted); white-space: nowrap; }
   .count span { color: var(--brand-dark); font-weight: 700; font-size: 15px; }
   .count .fail { color: var(--err); font-weight: 600; font-size: 13px; }
-  .thumbs { display: flex; gap: 8px; overflow-x: auto; padding: 12px 0 2px; min-height: 4px; }
-  .thumb {
-    position: relative; width: 66px; height: 66px; flex: 0 0 auto;
+  .pill {
+    background: var(--brand-soft); color: var(--brand-dark); border: 0; border-radius: 999px;
+    padding: 8px 14px; font-size: 14px; font-weight: 600; cursor: pointer;
   }
+  .thumbs { display: flex; gap: 8px; overflow-x: auto; padding: 12px 0 2px; min-height: 4px; }
+  .thumb { position: relative; width: 62px; height: 62px; flex: 0 0 auto; }
   .thumb img {
     width: 100%; height: 100%; object-fit: cover; border-radius: 10px;
     border: 1px solid var(--line); background: #eef1f4; display: block;
@@ -528,7 +616,7 @@ PAGE = r"""<!doctype html>
   .thumb.uploading img { opacity: .4; }
   .thumb.uploading::after {
     content: "上传中"; position: absolute; inset: 0; display: flex; align-items: center;
-    justify-content: center; font-size: 11px; color: var(--brand-dark);
+    justify-content: center; font-size: 11px; color: #fff; text-shadow: 0 1px 2px rgba(0,0,0,.7);
   }
   .thumb.failed img { border-color: var(--err); opacity: .55; }
   .thumb.failed::after {
@@ -536,22 +624,75 @@ PAGE = r"""<!doctype html>
     justify-content: center; text-align: center; padding: 2px; font-size: 10px; line-height: 1.3;
     color: #fff; background: rgba(214, 69, 69, .78); border-radius: 10px;
   }
-  .stage {
-    position: relative; border-radius: 14px; overflow: hidden; background: #0b0f14;
-    aspect-ratio: 4 / 3; margin-top: 12px;
+  .hint { margin: 12px 0 0; font-size: 13px; color: var(--muted); text-align: center; min-height: 18px; transition: opacity .5s; }
+  .hint.err { color: var(--err); }
+  .hint.fade { opacity: 0; }
+
+  /* ---- 全屏实拍模式 ---- */
+  #shootPanel { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 18px; }
+  body.live-on #shootPanel {
+    position: fixed; inset: 0; z-index: 100; background: #000;
+    border: 0; border-radius: 0; padding: 0; overflow: hidden;
   }
+  body.live-on .topbar {
+    position: absolute; top: 0; left: 0; right: 0; z-index: 12;
+    padding: calc(12px + env(safe-area-inset-top)) 14px 28px;
+    background: linear-gradient(to bottom, rgba(0, 0, 0, .62), rgba(0, 0, 0, 0));
+    color: #fff;
+  }
+  body.live-on .who-label, body.live-on .count { color: rgba(255, 255, 255, .82); }
+  body.live-on .who strong { color: #fff; }
+  body.live-on .count span { color: #fff; }
+  body.live-on .count .fail { color: #ff9a9a; }
+  body.live-on .pill {
+    background: rgba(0, 0, 0, .42); color: #fff; border: 1px solid rgba(255, 255, 255, .38);
+    backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+  }
+  body.live-on .thumbs {
+    position: absolute; left: 0; right: 0; bottom: calc(170px + env(safe-area-inset-bottom));
+    z-index: 12; padding: 0 14px; margin: 0;
+  }
+  body.live-on .thumbs:empty { display: none; }
+  body.live-on .thumb img { border-color: rgba(255, 255, 255, .35); background: rgba(255, 255, 255, .12); }
+
+  #liveWrap { position: absolute; inset: 0; z-index: 1; }
+  .stage { position: absolute; inset: 0; background: #000; overflow: hidden; }
   .stage video { width: 100%; height: 100%; object-fit: cover; display: block; }
   .stage .flash {
     position: absolute; inset: 0; background: #fff; opacity: 0; pointer-events: none;
     transition: opacity .09s;
   }
   .stage .flash.on { opacity: .8; }
-  #shotBtn { margin-top: 12px; }
-  .actions { display: flex; gap: 10px; margin-top: 12px; }
-  .btn.big { height: 88px; font-size: 21px; border-radius: 18px; flex: 1; letter-spacing: 2px; }
-  .btn.ghost.side { width: 108px; height: 88px; border-radius: 18px; font-size: 15px; flex: 0 0 auto; }
-  .hint { margin: 14px 0 0; font-size: 13px; color: var(--muted); text-align: center; min-height: 18px; }
-  .hint.err { color: var(--err); }
+  body.live-on .hint {
+    position: absolute; left: 0; right: 0; bottom: calc(134px + env(safe-area-inset-bottom));
+    z-index: 12; margin: 0; padding: 0 16px; color: rgba(255, 255, 255, .92);
+    font-size: 13px; text-shadow: 0 1px 3px rgba(0, 0, 0, .8); pointer-events: none;
+  }
+  body.live-on .hint.err { color: #ffb3b3; }
+  body.live-on .bar {
+    position: absolute; left: 0; right: 0; bottom: 0; z-index: 13;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 30px calc(24px + env(safe-area-inset-bottom));
+  }
+  .shutter {
+    width: 84px; height: 84px; border-radius: 50%; background: #fff; cursor: pointer;
+    border: 5px solid rgba(255, 255, 255, .5);
+    box-shadow: 0 0 0 4px rgba(0, 0, 0, .3), 0 6px 18px rgba(0, 0, 0, .45);
+    flex: 0 0 auto; padding: 0; transition: transform .06s;
+  }
+  .shutter:active { transform: scale(.92); }
+  .shutter:disabled { opacity: .55; }
+  .round {
+    width: 64px; height: 64px; border-radius: 50%; background: rgba(0, 0, 0, .42); color: #fff;
+    border: 1px solid rgba(255, 255, 255, .42); font-size: 13px; line-height: 1.15;
+    display: flex; align-items: center; justify-content: center; text-align: center;
+    backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); flex: 0 0 auto;
+    padding: 0; cursor: pointer;
+  }
+  .round:active { background: rgba(0, 0, 0, .62); }
+
+  /* ---- 回退模式（无 HTTPS / 无相机权限） ---- */
+  .bar.snap { display: flex; gap: 10px; margin-top: 12px; }
 </style>
 </head>
 <body>
@@ -567,13 +708,17 @@ PAGE = r"""<!doctype html>
     <button id="startBtn" class="btn primary">开始拍摄</button>
   </section>
 
-  <section id="shootPanel" class="card hidden">
-    <div class="who">
-      <span class="who-label">正在拍</span>
-      <strong id="whoName">—</strong>
-      <button id="switchBtn" class="link">下一位</button>
+  <section id="shootPanel" class="hidden">
+    <div class="topbar">
+      <div class="who">
+        <span class="who-label">正在拍</span>
+        <strong id="whoName">—</strong>
+      </div>
+      <div class="top-right">
+        <div class="count"><span id="countNum">0</span> 张<span id="failInfo" class="fail"></span></div>
+        <button id="switchBtn" class="pill">下一位</button>
+      </div>
     </div>
-    <div class="count"><span id="countNum">0</span> 张已上传<span id="failInfo" class="fail"></span></div>
     <div class="thumbs" id="thumbs"></div>
 
     <div id="liveWrap" class="hidden">
@@ -581,17 +726,21 @@ PAGE = r"""<!doctype html>
         <video id="video" autoplay playsinline muted></video>
         <div id="flash" class="flash"></div>
       </div>
-      <button id="shotBtn" class="btn primary big">拍一张</button>
-    </div>
-
-    <div id="snapWrap" class="hidden">
-      <div class="actions">
-        <button id="cameraBtn" class="btn primary big">拍照</button>
-        <button id="albumBtn" class="btn ghost side">从相册选</button>
+      <p class="hint" id="hint">正在准备相机…</p>
+      <div class="bar">
+        <button id="albumBtnLive" class="round">相册</button>
+        <button id="shotBtn" class="shutter" aria-label="拍一张"></button>
+        <button id="sysCamBtn" class="round">系统<br>相机</button>
       </div>
     </div>
 
-    <p class="hint" id="hint">拍完一张会自动上传，可连续拍多张</p>
+    <div id="snapWrap" class="hidden">
+      <p class="hint" id="hint2">拍完一张会自动上传，可连续拍多张</p>
+      <div class="bar snap">
+        <button id="cameraBtn" class="btn primary big">拍照</button>
+        <button id="albumBtnSnap" class="btn ghost side">从相册选</button>
+      </div>
+    </div>
   </section>
 </div>
 
@@ -601,18 +750,34 @@ PAGE = r"""<!doctype html>
 <script>
 (function () {
   var $ = function (id) { return document.getElementById(id); };
-  var MAX_SIDE = 1800;
+  var MAX_SIDE = 2400;
+  var JPEG_Q = 0.88;
   var currentName = '';
   var nextOrder = 1;
   var nextReady = Promise.resolve();
   var items = [];
   var liveStream = null;
   var liveStarting = null;
+  var shotChain = Promise.resolve();
+  var hintTimer = null;
 
   function setHint(msg, isErr) {
-    var el = $('hint');
-    el.textContent = msg;
-    el.classList.toggle('err', !!isErr);
+    ['hint', 'hint2'].forEach(function (id) {
+      var el = $(id);
+      if (!el) return;
+      el.textContent = msg;
+      el.classList.toggle('err', !!isErr);
+      el.classList.remove('fade');
+    });
+    clearTimeout(hintTimer);
+    if (!isErr) {
+      hintTimer = setTimeout(function () {
+        ['hint', 'hint2'].forEach(function (id) {
+          var el = $(id);
+          if (el) el.classList.add('fade');
+        });
+      }, 2800);
+    }
   }
 
   function refreshCount() {
@@ -622,25 +787,41 @@ PAGE = r"""<!doctype html>
       else if (items[i].status === 'failed') failed++;
     }
     $('countNum').textContent = done;
-    $('failInfo').textContent = failed ? '  ·  失败 ' + failed + ' 张' : '';
+    $('failInfo').textContent = failed ? ' · 失败 ' + failed + ' 张' : '';
   }
 
   function canLive() {
     return !!(window.isSecureContext && navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
   }
 
+  function stopLive() {
+    if (liveStream) {
+      try { liveStream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
+    }
+    liveStream = null;
+    try { $('video').srcObject = null; } catch (e) {}
+  }
+
   function ensureLive() {
     if (liveStream) return Promise.resolve(true);
     if (!canLive()) return Promise.resolve(false);
     if (liveStarting) return liveStarting;
-    liveStarting = navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1440 } },
-      audio: false
-    }).then(function (s) {
+    var tries = [
+      { video: { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 }, frameRate: { ideal: 30 } }, audio: false },
+      { video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1440 } }, audio: false },
+      { video: true, audio: false }
+    ];
+    liveStarting = (function next(i) {
+      return navigator.mediaDevices.getUserMedia(tries[i]).catch(function (e) {
+        if (i + 1 < tries.length) return next(i + 1);
+        throw e;
+      });
+    })(0).then(function (s) {
       liveStream = s;
       liveStarting = null;
-      $('video').srcObject = s;
-      var p = $('video').play();
+      var v = $('video');
+      v.srcObject = s;
+      var p = v.play();
       if (p && p.catch) p.catch(function () {});
       return true;
     }).catch(function () {
@@ -650,11 +831,22 @@ PAGE = r"""<!doctype html>
     return liveStarting;
   }
 
+  function liveInfo() {
+    try {
+      var t = liveStream && liveStream.getVideoTracks()[0];
+      var s = t && t.getSettings ? t.getSettings() : null;
+      if (s && s.width) return s.width + '×' + s.height;
+    } catch (e) {}
+    return '';
+  }
+
   function applyMode(live) {
+    document.body.classList.toggle('live-on', !!live);
     if (live) {
       $('liveWrap').classList.remove('hidden');
       $('snapWrap').classList.add('hidden');
-      setHint('连拍已就绪：点“拍一张”或点画面直接拍，不弹确认');
+      var info = liveInfo();
+      setHint('已就绪' + (info ? '（' + info + '）' : '') + '：点白色圆钮或点画面即拍，自动上传');
     } else {
       $('liveWrap').classList.add('hidden');
       $('snapWrap').classList.remove('hidden');
@@ -670,7 +862,7 @@ PAGE = r"""<!doctype html>
       img.onload = function () {
         var w = img.naturalWidth, h = img.naturalHeight;
         var maxSide = Math.max(w, h);
-        if (maxSide <= MAX_SIDE && file.size <= 800 * 1024) {
+        if (maxSide <= MAX_SIDE && file.size <= 600 * 1024) {
           URL.revokeObjectURL(url);
           resolve(file);
           return;
@@ -687,8 +879,8 @@ PAGE = r"""<!doctype html>
         ctx.drawImage(img, 0, 0, cw, ch);
         canvas.toBlob(function (blob) {
           URL.revokeObjectURL(url);
-          resolve(blob && blob.size < file.size ? blob : file);
-        }, 'image/jpeg', 0.8);
+          resolve(blob || file);
+        }, 'image/jpeg', JPEG_Q);
       };
       img.onerror = function () {
         URL.revokeObjectURL(url);
@@ -785,15 +977,9 @@ PAGE = r"""<!doctype html>
     if (navigator.vibrate) navigator.vibrate(15);
   }
 
-  function shoot() {
-    if (!currentName) return;
-    var name = currentName;
-    nextReady.then(function () {
-      if (currentName !== name) return;
-      var v = $('video');
-      if (!v.videoWidth) return;
-      var order = nextOrder++;
-      flash();
+  function canvasFrame(v) {
+    return new Promise(function (resolve) {
+      if (!v.videoWidth) { resolve(null); return; }
       var maxSide = Math.max(v.videoWidth, v.videoHeight);
       var scale = Math.min(1, MAX_SIDE / maxSide);
       var canvas = document.createElement('canvas');
@@ -803,9 +989,42 @@ PAGE = r"""<!doctype html>
       ctx.fillStyle = '#fff';
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
-      canvas.toBlob(function (blob) {
-        if (blob) createItem(blob, name, order, true);
-      }, 'image/jpeg', 0.8);
+      canvas.toBlob(function (blob) { resolve(blob || null); }, 'image/jpeg', JPEG_Q);
+    });
+  }
+
+  // 取一帧：优先 ImageCapture.takePhoto（原图清晰度），不支持时退回 canvas 抓帧
+  function grabFrame() {
+    var v = $('video');
+    var track = liveStream && liveStream.getVideoTracks()[0];
+    if (window.ImageCapture && track && track.readyState === 'live') {
+      try {
+        var ic = new ImageCapture(track);
+        if (ic && ic.takePhoto) {
+          return ic.takePhoto().then(function (blob) {
+            return compress(blob);
+          }).catch(function () {
+            return canvasFrame(v);
+          });
+        }
+      } catch (e) {}
+    }
+    return canvasFrame(v);
+  }
+
+  function shoot() {
+    if (!currentName) return;
+    var name = currentName;
+    nextReady.then(function () {
+      if (currentName !== name) return;
+      var order = nextOrder++;
+      flash();
+      shotChain = shotChain.then(function () {
+        if (currentName !== name) return;
+        return grabFrame().then(function (blob) {
+          if (blob) createItem(blob, name, order, true);
+        });
+      }).catch(function () {});
     });
   }
 
@@ -815,6 +1034,7 @@ PAGE = r"""<!doctype html>
     currentName = name;
     nextOrder = 1;
     items = [];
+    shotChain = Promise.resolve();
     $('thumbs').innerHTML = '';
     $('whoName').textContent = name;
     $('countNum').textContent = '0';
@@ -825,15 +1045,12 @@ PAGE = r"""<!doctype html>
     nextReady = fetch('/next?name=' + encodeURIComponent(name))
       .then(function (r) { return r.json(); })
       .then(function (d) {
-        if (currentName === name) {
-          nextOrder = d.next || 1;
-        }
+        if (currentName === name) nextOrder = d.next || 1;
       })
       .catch(function () {});
     ensureLive().then(function (ok) {
       if (currentName !== name) return;
       applyMode(ok);
-      if (ok) setHint('连拍已就绪：点“拍一张”或点画面直接拍，不弹确认');
     });
   }
 
@@ -847,6 +1064,12 @@ PAGE = r"""<!doctype html>
         createItem(picked[i], name, nextOrder++, false);
       }
     });
+    // 系统相机回来 / 相册选图后，若实拍流已停掉就重新拉起
+    if (!liveStream && canLive()) {
+      ensureLive().then(function (ok) {
+        if (currentName && ok && currentName === name) applyMode(true);
+      });
+    }
   }
 
   $('startBtn').onclick = function () { start($('nameInput').value); };
@@ -855,13 +1078,20 @@ PAGE = r"""<!doctype html>
   });
   $('switchBtn').onclick = function () {
     currentName = '';
+    document.body.classList.remove('live-on');
     $('nameInput').value = '';
     $('namePanel').classList.remove('hidden');
     $('shootPanel').classList.add('hidden');
     $('nameInput').focus();
+    window.scrollTo(0, 0);
   };
   $('cameraBtn').onclick = function () { $('cameraInput').click(); };
-  $('albumBtn').onclick = function () { $('albumInput').click(); };
+  $('albumBtnSnap').onclick = function () { $('albumInput').click(); };
+  $('albumBtnLive').onclick = function () { $('albumInput').click(); };
+  $('sysCamBtn').onclick = function () {
+    stopLive();                       // 先释放相机，避免与系统相机冲突
+    $('cameraInput').click();
+  };
   $('shotBtn').onclick = shoot;
   $('video').onclick = shoot;
   $('cameraInput').addEventListener('change', function (e) {
@@ -873,6 +1103,14 @@ PAGE = r"""<!doctype html>
     var files = e.target.files;
     e.target.value = '';
     if (files && files.length) onPick(files);
+  });
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible' && currentName && canLive() && !liveStream) {
+      ensureLive().then(function (ok) {
+        if (currentName && ok) applyMode(true);
+        else if (currentName) applyMode(false);
+      });
+    }
   });
 })();
 </script>
@@ -911,7 +1149,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
         elif path == "/qr":
             url = QR_TARGET or ("http://127.0.0.1:%d" % PORT)
-            html = qr_page_html(url)
+            html = qr_page_html(url, QR_FIXED)
             if html is None:
                 html = ("<!doctype html><meta charset='utf-8'><title>手机扫码进入</title>"
                         "<body style='font-family:sans-serif;padding:24px'><h3>请用手机访问下面的地址：</h3>"
@@ -1020,7 +1258,8 @@ def main():
     print("  关闭本窗口即停止服务", flush=True)
     print("=" * 56, flush=True)
     if url:
-        show_qr(url)
+        _host = named_tunnel_cfg()[1] or ""
+        show_qr(url, fixed=bool(_host and _host in url))
     try:
         while True:
             time.sleep(1)
