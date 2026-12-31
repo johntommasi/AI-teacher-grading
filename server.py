@@ -10,22 +10,19 @@
 终端打印访问地址并弹出二维码，手机扫码即可网页内连拍；
 照片自动保存到 photos/<姓名>/01.jpg、02.jpg ...
 
-授权：离线 Ed25519 签名授权码，未授权可试用 7 天。
 """
-import base64
-import hashlib
 import json
 import os
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import urllib.parse
-import uuid
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -82,154 +79,69 @@ def lan_ip():
         s.close()
 
 
-# ---------------- 授权（离线 Ed25519 签名，不联网） ----------------
-LICENSE_PUBKEY = "57c70582a41f41f1674ba2b3a0e336f493b7338fa7e309251107ecab640d2d52"
-TRIAL_DAYS = 7
-STATE_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "PaperScan")
-STATE_PATH = os.path.join(STATE_DIR, "license.json")
+def ts_exe():
+    candidates = ["tailscale"]
+    if sys.platform == "win32":
+        candidates.append(r"C:\Program Files\Tailscale\tailscale.exe")
+        candidates.append(r"C:\Program Files (x86)\Tailscale\tailscale.exe")
+    for exe in candidates:
+        try:
+            subprocess.check_output([exe, "version"], stderr=subprocess.DEVNULL, timeout=3)
+            return exe
+        except Exception:
+            continue
+    return None
 
 
-def _b64u_decode(s):
-    s = s.strip().replace("-", "+").replace("_", "/")
-    s += "=" * (-len(s) % 4)
-    return base64.b64decode(s)
-
-
-def verify_code(code):
-    """校验授权码，返回 payload 字典；无效/过期返回 None。"""
+def tailscale_ip(exe):
+    if not exe:
+        return None
     try:
-        code = (code or "").strip()
-        if not code.startswith("TCHR1."):
-            return None
-        a, b = code[len("TCHR1."):].split(".")
-        raw = _b64u_decode(a)
-        sig = _b64u_decode(b)
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-        Ed25519PublicKey.from_public_bytes(bytes.fromhex(LICENSE_PUBKEY)).verify(sig, raw)
-        payload = json.loads(raw.decode("utf-8"))
-        if payload.get("v") != 1:
-            return None
-        t = str(payload.get("t", "0"))
-        if t != "0" and t < time.strftime("%Y-%m-%d"):
-            return None
-        return payload
+        out = subprocess.check_output([exe, "ip", "-4"], stderr=subprocess.DEVNULL, timeout=4)
+        lines = out.decode("utf-8", "ignore").strip().splitlines()
+        if lines and lines[0].strip():
+            return lines[0].strip()
+    except Exception:
+        pass
+    return None
+
+
+def tailscale_dns(exe):
+    if not exe:
+        return None
+    try:
+        out = subprocess.check_output([exe, "status", "--json"], stderr=subprocess.DEVNULL, timeout=5)
+        d = json.loads(out.decode("utf-8", "ignore"))
+        dns = ((d.get("Self") or {}).get("DNSName") or "").rstrip(".")
+        return dns or None
     except Exception:
         return None
 
 
-def machine_code():
-    """本机稳定标识 → 机器码 XXXX-XXXX-XXXX（重装系统或换主板/硬盘可能变化）。"""
-    parts = []
-    if sys.platform == "win32":
+def ensure_cert(exe, dns):
+    """尝试用 tailscale cert 获取 Let's Encrypt 证书；失败返回 (None, None)。"""
+    if not exe or not dns:
+        return None, None
+    cert_dir = os.path.join(BASE_DIR, "certs")
+    cert_path = os.path.join(cert_dir, dns + ".crt")
+    key_path = os.path.join(cert_dir, dns + ".key")
+    fresh = False
+    if os.path.isfile(cert_path) and os.path.isfile(key_path):
+        fresh = (time.time() - os.path.getmtime(cert_path)) < 60 * 24 * 3600
+    if not fresh:
+        os.makedirs(cert_dir, exist_ok=True)
         try:
-            import winreg
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography") as k:
-                guid, _ = winreg.QueryValueEx(k, "MachineGuid")
-                parts.append(str(guid))
+            subprocess.check_output(
+                [exe, "cert", "--cert-file", cert_path, "--key-file", key_path, dns],
+                stderr=subprocess.STDOUT, timeout=30)
         except Exception:
-            pass
-    try:
-        parts.append(str(uuid.getnode()))
-    except Exception:
-        pass
-    if not parts:
-        parts.append(socket.gethostname())
-    h = hashlib.sha256(("paperscan|" + "|".join(parts)).encode("utf-8")).hexdigest().upper()
-    return "%s-%s-%s" % (h[:4], h[4:8], h[8:12])
+            return None, None
+    if os.path.isfile(cert_path) and os.path.isfile(key_path):
+        return cert_path, key_path
+    return None, None
 
 
-def check_code(code):
-    """返回 (payload, 错误说明)。payload 为 None 表示不可用。"""
-    payload = verify_code(code)
-    if not payload:
-        return None, "授权码无效或已过期"
-    if payload.get("m") != machine_code():
-        return None, "此授权码绑定的是另一台电脑（本机机器码 %s），请联系卖家重发" % machine_code()
-    return payload, ""
-
-
-def license_text(payload):
-    t = str(payload.get("t", "0"))
-    who = payload.get("n") or ""
-    s = "已授权"
-    if who:
-        s += "（%s）" % who
-    s += "，永久有效" if t == "0" else "，有效期至 %s" % t
-    return s
-
-
-def load_state():
-    try:
-        with open(STATE_PATH, encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {}
-
-
-def save_state(st):
-    try:
-        os.makedirs(STATE_DIR, exist_ok=True)
-        with open(STATE_PATH, "w", encoding="utf-8") as f:
-            json.dump(st, f, ensure_ascii=False)
-    except Exception:
-        pass
-
-
-def _trial_left(trial_start):
-    try:
-        d0 = time.mktime(time.strptime(trial_start, "%Y-%m-%d"))
-        d1 = time.mktime(time.strptime(time.strftime("%Y-%m-%d"), "%Y-%m-%d"))
-        return TRIAL_DAYS - int(round((d1 - d0) / 86400.0))
-    except Exception:
-        return 0
-
-
-def ensure_license(force_prompt=False):
-    """返回 (是否可用, 状态说明)。首次运行自动进入 7 天试用。"""
-    mc = machine_code()
-    st = load_state()
-    if st.get("m") != mc:  # 换了电脑：清空旧状态，避免拷状态绕过试用
-        st = {}
-    st["m"] = mc
-    code = st.get("code")
-    if code and not force_prompt:
-        payload, _err = check_code(code)
-        if payload:
-            return True, license_text(payload)
-        st.pop("code", None)
-    trial_start = st.get("trial_start")
-    left = _trial_left(trial_start) if trial_start else 0
-    if trial_start and not force_prompt and left > 0:
-        save_state(st)
-        return True, "试用中，剩余 %d 天（激活授权请运行：卷子拍照.exe -a）" % left
-    print("-" * 56)
-    print("  本机机器码：%s" % mc)
-    if trial_start:
-        print("  试用已结束，请输入授权码激活（一次购买，永久使用）")
-    else:
-        print("  尚未激活：把上面的机器码发给卖家换取授权码，")
-        print("  粘贴授权码后回车；直接回车可免费试用 %d 天" % TRIAL_DAYS)
-    try:
-        code = input("  授权码：").strip()
-    except Exception:
-        code = ""
-    if code:
-        payload, err = check_code(code)
-        if payload:
-            st["code"] = code
-            save_state(st)
-            return True, license_text(payload)
-        print("  %s，请检查是否复制完整。" % err)
-        save_state(st)
-        return False, ""
-    if trial_start:
-        save_state(st)
-        if left > 0:
-            return True, "试用中，剩余 %d 天" % left
-        return False, ""
-    st["trial_start"] = time.strftime("%Y-%m-%d")
-    save_state(st)
-    return True, "试用开始，剩余 %d 天" % TRIAL_DAYS
+STATE_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "PaperScan")
 
 
 # ---------------- 公网通道（cloudflared 免费快速隧道，免注册） ----------------
@@ -657,7 +569,8 @@ PAGE = r"""<!doctype html>
 
   #liveWrap { position: absolute; inset: 0; z-index: 1; }
   .stage { position: absolute; inset: 0; background: #000; overflow: hidden; }
-  .stage video { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .stage video { width: 100%; height: 100%; object-fit: contain; display: block; }
+  body.live-fit .stage video { object-fit: cover; }
   .stage .flash {
     position: absolute; inset: 0; background: #fff; opacity: 0; pointer-events: none;
     transition: opacity .09s;
@@ -757,6 +670,8 @@ PAGE = r"""<!doctype html>
   var nextReady = Promise.resolve();
   var items = [];
   var liveStream = null;
+  var liveW = 0;
+  var liveH = 0;
   var liveStarting = null;
   var shotChain = Promise.resolve();
   var hintTimer = null;
@@ -799,6 +714,8 @@ PAGE = r"""<!doctype html>
       try { liveStream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
     }
     liveStream = null;
+    liveW = 0;
+    liveH = 0;
     try { $('video').srcObject = null; } catch (e) {}
   }
 
@@ -806,24 +723,70 @@ PAGE = r"""<!doctype html>
     if (liveStream) return Promise.resolve(true);
     if (!canLive()) return Promise.resolve(false);
     if (liveStarting) return liveStarting;
-    var tries = [
-      { video: { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 }, frameRate: { ideal: 30 } }, audio: false },
-      { video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1440 } }, audio: false },
+    var wantPortrait = window.innerHeight >= window.innerWidth;
+    var scr = Math.max(1, Math.min(window.innerWidth, window.innerHeight) / Math.max(window.innerWidth, window.innerHeight));
+    var env = { facingMode: { ideal: 'environment' } };
+    function vc(w, h, ar) {
+      var c = { width: { ideal: w }, height: { ideal: h } };
+      if (ar) c.aspectRatio = { ideal: ar };
+      return { video: Object.assign({}, env, c), audio: false };
+    }
+    // 按屏幕方向尝试各种分辨率：即使浏览器只给横屏传感器流，也继续试到拿到竖屏流为止
+    var tries = wantPortrait ? [
+      vc(1080, Math.round(1080 * Math.max(window.innerWidth, window.innerHeight) / Math.max(1, Math.min(window.innerWidth, window.innerHeight))), scr),
+      vc(1080, 1920, 9 / 16),
+      vc(720, 1280, 9 / 16),
+      vc(1080, 1440, 3 / 4),
+      vc(1920, 1080),
+      vc(1280, 720),
+      { video: env, audio: false },
+      { video: true, audio: false }
+    ] : [
+      vc(1920, 1080, 16 / 9),
+      vc(1280, 720, 16 / 9),
+      vc(1440, 1080, 4 / 3),
+      { video: env, audio: false },
       { video: true, audio: false }
     ];
-    liveStarting = (function next(i) {
-      return navigator.mediaDevices.getUserMedia(tries[i]).catch(function (e) {
-        if (i + 1 < tries.length) return next(i + 1);
-        throw e;
+    function readDims(v) {
+      return new Promise(function (resolve) {
+        var done = false, timer = null;
+        function finish() {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          v.onloadedmetadata = null;
+          resolve({ w: v.videoWidth || 0, h: v.videoHeight || 0 });
+        }
+        v.onloadedmetadata = finish;
+        timer = setTimeout(finish, 1200);
       });
-    })(0).then(function (s) {
-      liveStream = s;
+    }
+    function attempt(i) {
+      if (i >= tries.length) return Promise.resolve(false);
+      return navigator.mediaDevices.getUserMedia(tries[i]).then(function (s) {
+        var v = $('video');
+        v.srcObject = s;
+        var p = v.play();
+        if (p && p.catch) p.catch(function () {});
+        return readDims(v).then(function (d) {
+          var gotPortrait = d.h > d.w && d.h > 0;
+          if (d.w > 0 && gotPortrait !== wantPortrait && i + 1 < tries.length) {
+            try { s.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
+            return attempt(i + 1);
+          }
+          liveStream = s;
+          liveW = d.w;
+          liveH = d.h;
+          return true;
+        });
+      }).catch(function () {
+        return attempt(i + 1);
+      });
+    }
+    liveStarting = attempt(0).then(function (ok) {
       liveStarting = null;
-      var v = $('video');
-      v.srcObject = s;
-      var p = v.play();
-      if (p && p.catch) p.catch(function () {});
-      return true;
+      return ok;
     }).catch(function () {
       liveStarting = null;
       return false;
@@ -832,6 +795,7 @@ PAGE = r"""<!doctype html>
   }
 
   function liveInfo() {
+    if (liveW && liveH) return liveW + '×' + liveH;
     try {
       var t = liveStream && liveStream.getVideoTracks()[0];
       var s = t && t.getSettings ? t.getSettings() : null;
@@ -845,8 +809,10 @@ PAGE = r"""<!doctype html>
     if (live) {
       $('liveWrap').classList.remove('hidden');
       $('snapWrap').classList.add('hidden');
+      var gotPortrait = liveH > liveW;
+      document.body.classList.toggle('live-fit', (gotPortrait === (window.innerHeight >= window.innerWidth)));
       var info = liveInfo();
-      setHint('已就绪' + (info ? '（' + info + '）' : '') + '：点白色圆钮或点画面即拍，自动上传');
+      setHint('已就绪' + (info ? '（' + info + '）' : '') + '：点白色圆钮或画面即拍，无需确认，可连续拍');
     } else {
       $('liveWrap').classList.add('hidden');
       $('snapWrap').classList.remove('hidden');
@@ -1211,9 +1177,18 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {"ok": True, "name": name, "file": filename, "count": count})
 
 
+def start_https(cert_path, key_path, port):
+    srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert_path, key_path)
+    srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv
+
+
 def main():
     global PORT
-    force = ("-a" in sys.argv) or ("--activate" in sys.argv)
     pos = [a for a in sys.argv[1:] if not a.startswith("-")]
     if pos:
         try:
@@ -1221,15 +1196,6 @@ def main():
         except ValueError:
             pass
     os.makedirs(PHOTO_DIR, exist_ok=True)
-
-    ok, info = ensure_license(force)
-    if not ok:
-        print()
-        print("  未授权或试用已结束，程序退出。")
-        print("  获取授权码后运行：卷子拍照.exe -a 粘贴授权码即可激活。")
-        if getattr(sys, "frozen", False):
-            input("  按回车退出...")
-        sys.exit(2)
 
     try:
         server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
@@ -1243,23 +1209,59 @@ def main():
 
     print("=" * 56, flush=True)
     print("  卷子拍照归档 已启动", flush=True)
-    print("  授权状态：%s" % info, flush=True)
-    print("  正在建立公网通道（约 10 秒）...", flush=True)
-    proc, url = start_tunnel(PORT)
-    if url:
-        print("  手机访问（扫码或输入）：%s" % url, flush=True)
+
+    # 首选 Tailscale 内网 HTTPS 直连（速度快；已用第一版方式恢复）
+    ts_exe_path = ts_exe()
+    ts_ip = tailscale_ip(ts_exe_path)
+    ts_dns = tailscale_dns(ts_exe_path)
+    cert_path, key_path = None, None
+    if ts_exe_path and ts_dns:
+        print("  正在准备 Tailscale HTTPS 通道...", flush=True)
+        cert_path, key_path = ensure_cert(ts_exe_path, ts_dns)
+    https_srv = None
+    https_port = None
+    if cert_path:
+        for p in (8443, 8444):
+            try:
+                https_srv = start_https(cert_path, key_path, p)
+                https_port = p
+                break
+            except Exception:
+                continue
+
+    proc = None
+    url = None
+    if https_port and ts_dns:
+        url = "https://%s:%d" % (ts_dns, https_port)
+        print("  手机访问（Tailscale 直连，速度快）：%s" % url, flush=True)
+        print("  手机需登录同一 Tailscale 账号", flush=True)
         print_terminal_qr(url)
     else:
-        lan_url = "http://%s:%d" % (lan_ip(), PORT)
-        print("  [公网通道建立失败] 手机需与电脑在同一 WiFi，访问：%s" % lan_url, flush=True)
-        print_terminal_qr(lan_url)
+        if ts_exe_path is None:
+            print("  [未检测到 Tailscale] 改用公网通道...", flush=True)
+        elif not ts_dns:
+            print("  [Tailscale 未登录] 改用公网通道...", flush=True)
+        else:
+            print("  [未获取到 Tailscale HTTPS 证书] 可在管理台开启 DNS → HTTPS Certificates 后重试", flush=True)
+            print("  暂时改用公网通道...", flush=True)
+        print("  正在建立公网通道（约 10 秒）...", flush=True)
+        proc, url = start_tunnel(PORT)
+        if url:
+            print("  手机访问（扫码或输入）：%s" % url, flush=True)
+            print_terminal_qr(url)
+        else:
+            lan_url = "http://%s:%d" % (lan_ip(), PORT)
+            print("  [公网通道建立失败] 手机需与电脑在同一 WiFi，访问：%s" % lan_url, flush=True)
+            print_terminal_qr(lan_url)
+    if ts_ip and url and not url.startswith("http://" + ts_ip):
+        print("  Tailscale HTTP 备用：http://%s:%d" % (ts_ip, PORT), flush=True)
     print("  本机访问：http://127.0.0.1:%d" % PORT, flush=True)
     print("  照片保存到：%s" % PHOTO_DIR, flush=True)
     print("  关闭本窗口即停止服务", flush=True)
     print("=" * 56, flush=True)
     if url:
         _host = named_tunnel_cfg()[1] or ""
-        show_qr(url, fixed=bool(_host and _host in url))
+        show_qr(url, fixed=bool(https_port or (_host and _host in url)))
     try:
         while True:
             time.sleep(1)
@@ -1269,6 +1271,12 @@ def main():
         if proc:
             try:
                 proc.terminate()
+            except Exception:
+                pass
+        if https_srv:
+            try:
+                https_srv.shutdown()
+                https_srv.server_close()
             except Exception:
                 pass
         try:
